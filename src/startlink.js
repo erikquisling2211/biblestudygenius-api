@@ -3,8 +3,8 @@
  *
  *   https://sermons.biblestudygenius.com/start/<token>
  *
- * Tapping it goes straight to Stripe Checkout for the church plan (14-day trial), already tied to
- * that church. When payment completes, the Stripe webhook (churches.js) attaches the subscription
+ * Tapping it goes straight to Stripe Checkout for the monthly church plan (14-day trial), already tied
+ * to that church; add ?plan=year for the yearly plan ($1,490/year, also with the 14-day trial). When payment completes, the Stripe webhook (churches.js) attaches the subscription
  * to the EXISTING church (no duplicate) and emails a dashboard login. A church that already pays
  * is sent to the dashboard instead.
  *
@@ -14,6 +14,7 @@
 import crypto from "crypto";
 import { pool } from "./db.js";
 import { SERMONS_SITE } from "./smartlinks.js";
+import { churchPlan } from "./churchplan.js";
 
 const SITE_URL = (process.env.SITE_URL || "https://biblestudygenius.com").replace(/\/$/, "");
 const newToken = () => crypto.randomBytes(18).toString("base64url");
@@ -64,13 +65,19 @@ export function mountStartLinks(app, { admin, stripe }) {
       if (c.stripe_subscription_id) return res.redirect(303, `${SITE_URL}/dashboard`); // already signed up
       if (!stripe || !process.env.STRIPE_PRICE_ID) return res.status(503).type("html").send(message("Sign-up is unavailable", `Please try again shortly, or email <a href="mailto:support@biblestudygenius.com">support@biblestudygenius.com</a>.`));
 
+      const yearly = String(req.query.plan || "").toLowerCase() === "year";
+      let price = process.env.STRIPE_PRICE_ID;
+      if (yearly) {
+        price = (await churchPlan(stripe)).yearly;
+        if (!price) return res.status(503).type("html").send(message("Yearly sign-up is unavailable", `Please try again shortly, or email <a href="mailto:support@biblestudygenius.com">support@biblestudygenius.com</a> and we'll set it up.`));
+      }
       const session = await stripe.checkout.sessions.create({
         mode: "subscription",
-        line_items: [{ price: process.env.STRIPE_PRICE_ID, quantity: 1 }],
+        line_items: [{ price, quantity: 1 }],
         subscription_data: { trial_period_days: 14, metadata: { existingChurchId: String(c.id) } },
         allow_promotion_codes: true,
         client_reference_id: `church_${c.id}`,
-        custom_text: { submit: { message: `Starts your 14-day free trial for ${c.church_name}.`.slice(0, 1000) } },
+        custom_text: { submit: { message: `Starts your 14-day free trial for ${c.church_name}${yearly ? ", then $1,490 a year" : ""}.`.slice(0, 1000) } },
         metadata: { existingChurchId: String(c.id), name: c.church_name, city: c.city || "", state: c.state || "" },
         success_url: `${SITE_URL}/welcome?session_id={CHECKOUT_SESSION_ID}`,
         cancel_url: `${SERMONS_SITE}/c/${c.id}`,

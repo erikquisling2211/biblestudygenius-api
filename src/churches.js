@@ -23,6 +23,7 @@ import QRCode from "qrcode";
 import { ensureSmartLink, shareLinkFor, mountSmartLinks } from "./smartlinks.js";
 import { mountOutreach } from "./outreach.js";
 import { mountStartLinks } from "./startlink.js";
+import { churchPlan, isChurchPlanPrice } from "./churchplan.js";
 import { mountChurchExtras, upcomingEvents, extraStats, hasUpcomingManualEvents } from "./churchextras.js";
 import { mountChurchPro, initChurchPro, proStats, isPro, churchesNearZip, PRO_SQL } from "./churchpro.js";
 
@@ -1186,8 +1187,10 @@ export function mountChurches(app) {
         // (one-time "Give once" and $3/$9/$19 monthly links) — those must never create a church.
         let isChurchPlan = false;
         if (paid && process.env.STRIPE_PRICE_ID) {
+          // Monthly or yearly church plan (the website's yearly checkout and the yearly sign-up link).
+          const plan = await churchPlan(stripe);
           const items = await stripe.checkout.sessions.listLineItems(session.id, { limit: 10 });
-          isChurchPlan = items.data.some((li) => li.price && li.price.id === process.env.STRIPE_PRICE_ID);
+          isChurchPlan = items.data.some((li) => isChurchPlanPrice(plan, li.price));
         }
         if (paid && !isChurchPlan) console.log(`💝 Checkout ${session.id} is not the church plan (donation) — no church created`);
         if (paid && isChurchPlan) {
