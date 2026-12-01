@@ -75,6 +75,7 @@ export function mountStartLinks(app, { admin, stripe }) {
         mode: "subscription",
         line_items: [{ price, quantity: 1 }],
         subscription_data: { trial_period_days: 14, metadata: { existingChurchId: String(c.id) } },
+        managed_payments: { enabled: false }, // Codeus account has Managed Payments on by default; it rejects custom_text
         allow_promotion_codes: true,
         client_reference_id: `church_${c.id}`,
         custom_text: { submit: { message: `Starts your 14-day free trial for ${c.church_name}${yearly ? ", then $1,490 a year" : ""}.`.slice(0, 1000) } },

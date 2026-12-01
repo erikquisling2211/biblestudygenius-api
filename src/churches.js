@@ -1157,6 +1157,7 @@ export function mountChurches(app) {
         mode: "subscription",
         line_items: [{ price: process.env.STRIPE_PRICE_ID, quantity: 1 }],
         subscription_data: { trial_period_days: 14 },
+        managed_payments: { enabled: false }, // Codeus account has Managed Payments on by default; it rejects custom_text
         customer_email: email,
         allow_promotion_codes: true,
         metadata: {
