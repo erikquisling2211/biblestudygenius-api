@@ -827,7 +827,7 @@ export async function searchChannelVideos(ref, n = 15) {
   return {
     channel: chName,
     entries: entries
-      .map((e) => ({ id: e.id, title: e.title || "", channel: e.channel || e.uploader || chName, duration: e.duration || 0 }))
+      .map((e) => ({ id: e.id, title: e.title || "", channel: e.channel || e.uploader || chName, duration: e.duration || 0, liveStatus: e.live_status || null }))
       .filter((e) => e.id),
   };
 }

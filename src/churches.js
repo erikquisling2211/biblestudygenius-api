@@ -514,7 +514,7 @@ async function onboardChurch({ name, city, state, email, sourceType, sourceUrl, 
 
 // Process every active church that has a podcast feed (audio + study plan). Used by the weekly cron.
 async function processAllChurches() {
-  const { rows } = await pool.query(`SELECT id, name, youtube_url, feed_url FROM churches WHERE active AND feed_url IS NOT NULL ORDER BY id`);
+  const { rows } = await pool.query(`SELECT id, name, youtube_url, feed_url FROM churches WHERE active AND COALESCE(feed_url, '') <> '' ORDER BY id`);
   console.log(`⏰ Weekly run: ${rows.length} church(es)`);
   const out = [];
   for (const ch of rows) {
@@ -554,7 +554,7 @@ async function processAllChurches() {
 
   // Feed-less churches (e.g. Wix): scrape the site for the latest sermon audio.
   const scrapeRows = (await pool.query(
-    `SELECT * FROM churches WHERE active AND scrape_url IS NOT NULL AND feed_url IS NULL ORDER BY id`
+    `SELECT * FROM churches WHERE active AND scrape_url IS NOT NULL AND COALESCE(feed_url, '') = '' ORDER BY id`
   )).rows;
   if (scrapeRows.length) console.log(`⏰ Weekly scrape: ${scrapeRows.length} feed-less church(es)`);
   for (const ch of scrapeRows) {
@@ -570,7 +570,57 @@ async function processAllChurches() {
     }
   }
 
+  // Churches whose only source is a YouTube channel: process the newest Sunday sermon video.
+  out.push(...(await processYouTubeChurches()));
+
   console.log("⏰ Weekly run complete");
+  return out;
+}
+
+// A YouTube channel (not a single video) on churches with no podcast feed and no scrape source.
+const YT_CHANNEL_SQL = `SELECT id, name, youtube_url FROM churches
+   WHERE active AND COALESCE(feed_url, '') = '' AND scrape_url IS NULL AND COALESCE(youtube_url, '') <> ''
+   ORDER BY id`;
+const YT_VIDEO_RE = /(?:[?&]v=|youtu\.be\/|\/embed\/|\/live\/|\/shorts\/)[A-Za-z0-9_-]{11}/;
+// Uploads that aren't the Sunday sermon: classes, studies, clips, podcast episodes, conference sessions.
+const NOT_SERMON_RE = /\b(class|lesson|bible study|wednesday|youth|students?|kids|children|shorts?|trailer|teaser|promo|announcements?|podcast|panel|session|q ?& ?a|interview|recap|baptisms?|funeral|wedding|concert|choir|rehearsal)\b|\bS\d{1,2}E\d{1,3}\b|#shorts/i;
+
+// The newest upload on the channel that looks like a finished Sunday sermon or service.
+// Skips scheduled/live streams, clips under 15 minutes, and titles that name another kind of video.
+export function pickSermonVideo(entries) {
+  for (const e of entries || []) {
+    if (e.liveStatus === "is_upcoming" || e.liveStatus === "is_live" || e.liveStatus === "post_live") continue;
+    if (!e.duration || e.duration < 15 * 60 || e.duration > 4 * 3600) continue;
+    if (NOT_SERMON_RE.test(e.title || "")) continue;
+    return e;
+  }
+  return null;
+}
+
+// Weekly step for YouTube-only churches. With dryRun, only reports which video each church would get.
+async function processYouTubeChurches({ dryRun = false } = {}) {
+  const rows = (await pool.query(YT_CHANNEL_SQL)).rows.filter((ch) => !YT_VIDEO_RE.test(ch.youtube_url));
+  if (rows.length) console.log(`⏰ Weekly YouTube: ${rows.length} channel-only church(es)${dryRun ? " (dry run)" : ""}`);
+  const out = [];
+  for (const ch of rows) {
+    try {
+      const list = await searchChannelVideos(ch.youtube_url, 15);
+      if (list.error) { out.push({ church: ch.id, name: ch.name, error: list.error }); console.error(`cron youtube ${ch.name}:`, list.error); continue; }
+      const v = pickSermonVideo(list.entries);
+      if (!v) { out.push({ church: ch.id, name: ch.name, skipped: true, reason: "no sermon-length video" }); console.log(`↳ ${ch.name} (youtube): no sermon-length video`); continue; }
+      const have = await pool.query(`SELECT id FROM sermons WHERE church_id = $1 AND video_id = $2 LIMIT 1`, [ch.id, v.id]);
+      if (have.rows.length) { out.push({ church: ch.id, name: ch.name, skipped: true, videoId: v.id, title: v.title, sermonId: have.rows[0].id }); console.log(`↳ ${ch.name} (youtube): newest sermon video already processed`); continue; }
+      if (dryRun) { out.push({ church: ch.id, name: ch.name, wouldProcess: true, videoId: v.id, title: v.title, minutes: Math.round(v.duration / 60) }); continue; }
+      const r = await processYouTube(`https://www.youtube.com/watch?v=${v.id}`);
+      if (r.error) { out.push({ church: ch.id, name: ch.name, error: r.error, videoId: v.id }); console.error(`cron youtube ${ch.name}:`, r.error); continue; }
+      const sermonId = await saveSermon(ch.id, r, { videoId: r.videoId || v.id, startSec: r.sermonStartSec, endSec: r.sermonEndSec, audioUrl: r.audioUrl || null });
+      out.push({ church: ch.id, name: ch.name, sermonId, title: r.title, videoId: v.id, youtube: true });
+      console.log(`✅ ${ch.name} (youtube) -> sermon ${sermonId}: ${r.title} (video ${v.id})`);
+    } catch (e) {
+      out.push({ church: ch.id, name: ch.name, error: String((e && e.message) || e) });
+      console.error(`cron youtube ${ch.name} failed:`, (e && e.message) || e);
+    }
+  }
   return out;
 }
 
@@ -1072,6 +1122,13 @@ export function mountChurches(app) {
   });
 
   // Manually trigger the weekly run now (for testing). Processes all active churches with a feed.
+  // Which video the weekly job would process for each YouTube-only church (nothing is processed).
+  app.get("/admin/cron/youtube-preview", async (req, res) => {
+    if (!admin(req)) return res.status(401).json({ error: "unauthorized" });
+    try { res.json(await processYouTubeChurches({ dryRun: true })); }
+    catch (e) { console.error("GET /admin/cron/youtube-preview", e); res.status(500).json({ error: String((e && e.message) || e) }); }
+  });
+
   app.post("/admin/cron/run", async (req, res) => {
     if (!admin(req)) return res.status(401).json({ error: "unauthorized" });
     try {
