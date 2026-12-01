@@ -803,6 +803,12 @@ function channelUrl(ref) {
 
 // List a channel's recent uploads (flat metadata only). Every result is guaranteed
 // to be from that channel, so matching a sermon by title can't pick a lookalike church.
+// A channel's tab URL ("videos" or "streams"), or null when ref isn't a channel.
+export function channelTabUrl(ref, tab) {
+  const u = channelUrl(ref);
+  return u && /\/videos$/.test(u) ? u.replace(/\/videos$/, "/" + tab) : null;
+}
+
 export async function searchChannelVideos(ref, n = 15) {
   const url = channelUrl(ref);
   if (!url) return { error: "no channel", entries: [] };
@@ -826,6 +832,7 @@ export async function searchChannelVideos(ref, n = 15) {
   const chName = (out && out.title) || "";
   return {
     channel: chName,
+    channelId: (out && (out.channel_id || (/^UC[\w-]{20,}$/.test(out.id || "") ? out.id : null))) || null,
     entries: entries
       .map((e) => ({ id: e.id, title: e.title || "", channel: e.channel || e.uploader || chName, duration: e.duration || 0, liveStatus: e.live_status || null }))
       .filter((e) => e.id),

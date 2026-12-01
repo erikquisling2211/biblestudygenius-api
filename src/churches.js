@@ -11,7 +11,7 @@
  *   GET  /church/:id                   church detail + latest sermon (app)
  */
 import { pool } from "./db.js";
-import { processPodcastFeed, processYouTube, latestEpisode, searchYouTube, searchChannelVideos, processAudioUrl, scrapeWixSermons, detectSermonSource, detectGivingUrl } from "./sermonprocess.js";
+import { processPodcastFeed, processYouTube, latestEpisode, searchYouTube, searchChannelVideos, channelTabUrl, processAudioUrl, scrapeWixSermons, detectSermonSource, detectGivingUrl } from "./sermonprocess.js";
 import cron from "node-cron";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
@@ -587,6 +587,7 @@ const NOT_SERMON_RE = /\b(class|lesson|bible study|wednesday|youth|students?|kid
 
 // The newest upload on the channel that looks like a finished Sunday sermon or service.
 // Skips scheduled/live streams, clips under 15 minutes, and titles that name another kind of video.
+// entries must be newest first.
 export function pickSermonVideo(entries) {
   for (const e of entries || []) {
     if (e.liveStatus === "is_upcoming" || e.liveStatus === "is_live" || e.liveStatus === "post_live") continue;
@@ -597,6 +598,34 @@ export function pickSermonVideo(entries) {
   return null;
 }
 
+// A channel's uploads from the last 3 weeks, newest first, with duration and live status.
+// Sunday services are often live streams, which sit on the Streams tab rather than Videos, and the
+// flat tab listings carry no dates, so the channel's RSS feed supplies the order and upload dates.
+async function recentChannelUploads(ref) {
+  const [vids, streams] = await Promise.all([
+    searchChannelVideos(ref, 15),
+    channelTabUrl(ref, "streams") ? searchChannelVideos(channelTabUrl(ref, "streams"), 15) : Promise.resolve({ entries: [] }),
+  ]);
+  if (vids.error && streams.error) return { error: vids.error, entries: [] };
+  const meta = new Map();
+  for (const e of [...(streams.entries || []), ...(vids.entries || [])]) if (!meta.has(e.id)) meta.set(e.id, e);
+  const channelId = vids.channelId || streams.channelId;
+  if (!channelId) return { error: "channel id not found", entries: [] };
+  const r = await fetch(`https://www.youtube.com/feeds/videos.xml?channel_id=${channelId}`);
+  if (!r.ok) return { error: `channel feed ${r.status}`, entries: [] };
+  const xml = await r.text();
+  const cutoff = Date.now() - 21 * 86400000;
+  const entries = [];
+  for (const m of xml.matchAll(/<entry>([\s\S]*?)<\/entry>/g)) {
+    const id = (m[1].match(/<yt:videoId>([^<]+)</) || [])[1];
+    const published = Date.parse((m[1].match(/<published>([^<]+)</) || [])[1] || "");
+    if (!id || !(published >= cutoff) || !meta.has(id)) continue;
+    entries.push({ ...meta.get(id), published });
+  }
+  entries.sort((a, b) => b.published - a.published);
+  return { entries };
+}
+
 // Weekly step for YouTube-only churches. With dryRun, only reports which video each church would get.
 async function processYouTubeChurches({ dryRun = false } = {}) {
   const rows = (await pool.query(YT_CHANNEL_SQL)).rows.filter((ch) => !YT_VIDEO_RE.test(ch.youtube_url));
@@ -604,13 +633,13 @@ async function processYouTubeChurches({ dryRun = false } = {}) {
   const out = [];
   for (const ch of rows) {
     try {
-      const list = await searchChannelVideos(ch.youtube_url, 15);
+      const list = await recentChannelUploads(ch.youtube_url);
       if (list.error) { out.push({ church: ch.id, name: ch.name, error: list.error }); console.error(`cron youtube ${ch.name}:`, list.error); continue; }
       const v = pickSermonVideo(list.entries);
-      if (!v) { out.push({ church: ch.id, name: ch.name, skipped: true, reason: "no sermon-length video" }); console.log(`↳ ${ch.name} (youtube): no sermon-length video`); continue; }
+      if (!v) { out.push({ church: ch.id, name: ch.name, skipped: true, reason: "no sermon-length video in the last 3 weeks" }); console.log(`↳ ${ch.name} (youtube): no sermon-length video in the last 3 weeks`); continue; }
       const have = await pool.query(`SELECT id FROM sermons WHERE church_id = $1 AND video_id = $2 LIMIT 1`, [ch.id, v.id]);
       if (have.rows.length) { out.push({ church: ch.id, name: ch.name, skipped: true, videoId: v.id, title: v.title, sermonId: have.rows[0].id }); console.log(`↳ ${ch.name} (youtube): newest sermon video already processed`); continue; }
-      if (dryRun) { out.push({ church: ch.id, name: ch.name, wouldProcess: true, videoId: v.id, title: v.title, minutes: Math.round(v.duration / 60) }); continue; }
+      if (dryRun) { out.push({ church: ch.id, name: ch.name, wouldProcess: true, videoId: v.id, title: v.title, minutes: Math.round(v.duration / 60), published: new Date(v.published).toISOString().slice(0, 10) }); continue; }
       const r = await processYouTube(`https://www.youtube.com/watch?v=${v.id}`);
       if (r.error) { out.push({ church: ch.id, name: ch.name, error: r.error, videoId: v.id }); console.error(`cron youtube ${ch.name}:`, r.error); continue; }
       const sermonId = await saveSermon(ch.id, r, { videoId: r.videoId || v.id, startSec: r.sermonStartSec, endSec: r.sermonEndSec, audioUrl: r.audioUrl || null });
