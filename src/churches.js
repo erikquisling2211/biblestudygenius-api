@@ -454,6 +454,19 @@ async function provisionLogin(church, email, { needsSetup = false } = {}) {
   return tempPassword;
 }
 
+// Subscription over: keep the church listed (free), drop everything that makes it Pro (see PRO_SQL).
+async function downgradeToFree(stripeCustomerId) {
+  if (!stripeCustomerId) return;
+  const r = await pool.query(
+    `UPDATE churches SET active = true, pro = false, stripe_subscription_id = NULL
+      WHERE stripe_customer_id = $1 RETURNING id`,
+    [stripeCustomerId]
+  );
+  const ids = r.rows.map((x) => x.id);
+  if (ids.length) await pool.query(`DELETE FROM church_admins WHERE church_id = ANY($1::int[])`, [ids]);
+  console.log(`⬇️ Church(es) ${ids.join(", ") || "none"} back to a free listing (customer ${stripeCustomerId})`);
+}
+
 // A church already in our directory (e.g. from pastor outreach) pays through its sign-up link
 // (startlink.js): attach the subscription to that church instead of creating a duplicate.
 async function attachSubscription(churchId, { email, stripeCustomerId, stripeSubscriptionId }) {
@@ -1212,14 +1225,12 @@ export function mountChurches(app) {
             });
           }
         }
-      } else if (event.type === "customer.subscription.deleted") {
-        const sub = await stripe.subscriptions.retrieve(event.data.object.id);
-        await pool.query(`UPDATE churches SET active = false WHERE stripe_customer_id = $1`, [sub.customer]);
-        console.log(`🚫 Deactivated church(es) for customer ${sub.customer} (subscription canceled)`);
-      } else if (event.type === "customer.subscription.updated") {
+      } else if (event.type === "customer.subscription.deleted" || event.type === "customer.subscription.updated") {
+        // A church whose subscription ends stays listed as a free church: sermons keep showing in the app,
+        // but Pro (kits, midweek emails, dashboard login) stops. Signing up again restores it.
         const sub = await stripe.subscriptions.retrieve(event.data.object.id);
         const live = ["active", "trialing", "past_due"].includes(sub.status);
-        await pool.query(`UPDATE churches SET active = $2 WHERE stripe_customer_id = $1`, [sub.customer, live]);
+        if (!live) await downgradeToFree(sub.customer);
       }
       res.json({ received: true });
     } catch (e) {
