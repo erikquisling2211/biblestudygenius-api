@@ -171,6 +171,9 @@ async function initChurches() {
     );
   `);
   await pool.query(`CREATE INDEX IF NOT EXISTS church_requests_idx ON church_requests(status, created_at DESC);`);
+  // The church a request was fulfilled with, and when the requester was emailed about it.
+  await pool.query(`ALTER TABLE church_requests ADD COLUMN IF NOT EXISTS church_id INT;`);
+  await pool.query(`ALTER TABLE church_requests ADD COLUMN IF NOT EXISTS notified_at BIGINT;`);
   // Weekly sermon quiz (generated with the study plan) + the transcript it came from.
   await pool.query(`ALTER TABLE sermons ADD COLUMN IF NOT EXISTS quiz JSONB;`);
   await pool.query(`ALTER TABLE sermons ADD COLUMN IF NOT EXISTS transcript TEXT;`);
@@ -395,6 +398,82 @@ Review the queue: ${process.env.API_PUBLIC_URL || "https://biblestudygenius-api-
     });
     return res.ok;
   } catch (e) { console.error("sendRequestAlert", (e && e.message) || e); return false; }
+}
+
+// Tell the person who asked for a church that it's in the app, and ask them to pass it on.
+async function sendRequestDoneEmail({ email, churchName, sermonTitle, link }) {
+  if (!process.env.RESEND_API_KEY || !email) return false;
+  const from = process.env.RESEND_FROM || "Bible Study Genius <hello@biblestudygenius.com>";
+  const replyTo = process.env.REQUEST_REPLY_TO || "erik@biblestudygenius.com";
+  const forChurches = `${SITE_URL}/for-churches`;
+  const sermonLine = sermonTitle ? `Its latest sermon, "${sermonTitle}", is ready to listen to and study.` : "Its sermons are ready to listen to and study.";
+  const text = `Hi,
+
+Thanks for asking us to add ${churchName}. It's now in the Bible Study Genius app. ${sermonLine}
+
+Open ${churchName} in the app:
+${link}
+
+Every week, once a new sermon is posted, it shows up in the app with a summary, a study plan and a quiz, so you can stay in the Word, and in your pastor's sermon, all week.
+
+Would you share this with your pastor and church staff, and with friends from church? Just forward this email. They can follow along with each week's sermon too, and the app is free.
+
+If your pastor would like to see what we offer churches, it's all here: ${forChurches}
+
+Grace and peace,
+Erik
+Bible Study Genius`;
+  const esc = (v) => String(v).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+  const html = `<div style="font-family:-apple-system,Segoe UI,Arial,sans-serif;font-size:16px;line-height:1.6;color:#1c1c1c;max-width:560px">
+<p>Hi,</p>
+<p>Thanks for asking us to add <strong>${esc(churchName)}</strong>. It's now in the Bible Study Genius app. ${esc(sermonLine)}</p>
+<p style="margin:22px 0"><a href="${esc(link)}" style="display:inline-block;background:#d4af37;color:#14213d;font-weight:bold;text-decoration:none;padding:13px 24px;border-radius:8px">Open ${esc(churchName)} in the app &rarr;</a></p>
+<p>Every week, once a new sermon is posted, it shows up in the app with a summary, a study plan and a quiz, so you can stay in the Word, and in your pastor's sermon, all week.</p>
+<p><strong>Would you share this with your pastor and church staff, and with friends from church?</strong> Just forward this email. They can follow along with each week's sermon too, and the app is free.</p>
+<p>If your pastor would like to see what we offer churches, it's all here: <a href="${esc(forChurches)}" style="color:#b8860b">biblestudygenius.com/for-churches</a></p>
+<p>Grace and peace,<br>Erik<br>Bible Study Genius</p>
+</div>`;
+  try {
+    const res = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${process.env.RESEND_API_KEY}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ from, to: [email], reply_to: replyTo, subject: `${churchName} is now in Bible Study Genius`, text, html }),
+    });
+    if (!res.ok) console.error("sendRequestDoneEmail", res.status, await res.text().catch(() => ""));
+    return res.ok;
+  } catch (e) { console.error("sendRequestDoneEmail", (e && e.message) || e); return false; }
+}
+
+// Email everyone whose request was fulfilled (linked to a church) once that church has a sermon.
+// Runs when a request is marked done and every few minutes after, so a sermon still processing is picked up.
+let notifyRunning = false;
+async function notifyCompletedRequests() {
+  if (notifyRunning) return [];
+  notifyRunning = true;
+  const sent = [];
+  try {
+    const r = await pool.query(
+      `SELECT q.id, q.email, q.church_id, c.name AS church_name,
+              (SELECT s.title FROM sermons s WHERE s.church_id = q.church_id ORDER BY s.id DESC LIMIT 1) AS sermon_title
+         FROM church_requests q JOIN churches c ON c.id = q.church_id
+        WHERE q.status = 'done' AND q.church_id IS NOT NULL AND q.notified_at IS NULL
+          AND COALESCE(q.email, '') <> ''
+          AND EXISTS (SELECT 1 FROM sermons s WHERE s.church_id = q.church_id)`
+    );
+    for (const row of r.rows) {
+      const link = await ensureSmartLink(row.church_id);
+      const ok = await sendRequestDoneEmail({ email: row.email, churchName: row.church_name, sermonTitle: row.sermon_title, link });
+      if (ok) {
+        await pool.query(`UPDATE church_requests SET notified_at = $1 WHERE id = $2`, [Date.now(), row.id]);
+        sent.push({ request_id: row.id, church_id: row.church_id });
+      }
+    }
+  } catch (e) {
+    console.error("notifyCompletedRequests", (e && e.message) || e);
+  } finally {
+    notifyRunning = false;
+  }
+  return sent;
 }
 
 // Process a church's first sermon from whichever source is set on its row (feed / scrape / youtube),
@@ -743,6 +822,9 @@ export function mountChurches(app) {
     console.log("⏰ Weekly sermon cron scheduled (Mon 6:00 AM CT)");
   }
 
+  // Email requesters whose church now has a sermon (catches sermons that finish processing later).
+  setInterval(() => { notifyCompletedRequests().catch(() => {}); }, 10 * 60 * 1000);
+
   // Public: a user asks us to add their church. Lands in the church_requests queue.
   app.post("/church-request", async (req, res) => {
     const b = req.body || {};
@@ -777,7 +859,7 @@ export function mountChurches(app) {
       const where = status === "all" ? "" : "WHERE status = $1";
       const params = status === "all" ? [] : [status];
       const r = await pool.query(
-        `SELECT id, name, location, email, status, created_at FROM church_requests ${where} ORDER BY created_at DESC LIMIT 500`,
+        `SELECT id, name, location, email, status, created_at, church_id, notified_at FROM church_requests ${where} ORDER BY created_at DESC LIMIT 500`,
         params
       );
       res.json({ requests: r.rows });
@@ -787,14 +869,22 @@ export function mountChurches(app) {
     }
   });
 
-  // Admin: mark a request handled (or any status). body { status }
+  // Admin: mark a request handled (or any status). body { status, church_id? }
+  // With church_id, the requester is emailed as soon as that church has a sermon.
   app.post("/admin/church-request/:id", async (req, res) => {
     if (!admin(req)) return res.status(401).json({ error: "unauthorized" });
     const id = parseInt(req.params.id, 10);
-    const status = String((req.body || {}).status || "done").slice(0, 20);
+    const b = req.body || {};
+    const status = String(b.status || "done").slice(0, 20);
+    const churchId = parseInt(b.church_id, 10);
     try {
-      await pool.query(`UPDATE church_requests SET status = $1 WHERE id = $2`, [status, id]);
-      res.json({ ok: true });
+      if (Number.isFinite(churchId)) {
+        await pool.query(`UPDATE church_requests SET status = $1, church_id = $2 WHERE id = $3`, [status, churchId, id]);
+      } else {
+        await pool.query(`UPDATE church_requests SET status = $1 WHERE id = $2`, [status, id]);
+      }
+      const notified = await notifyCompletedRequests();
+      res.json({ ok: true, notified });
     } catch (e) {
       res.status(500).json({ error: String((e && e.message) || e) });
     }
@@ -861,15 +951,22 @@ export function mountChurches(app) {
         + '<td>' + esc(r.location) + '</td>'
         + '<td>' + (r.email ? '<a href="mailto:' + esc(r.email) + '">' + esc(r.email) + '</a>' : '') + '</td>'
         + '<td class="when">' + fmt(r.created_at) + '</td>'
-        + '<td>' + (done ? '<span class="badge-done">done</span>' : '<span class="badge-new">new</span>') + '</td>'
+        + '<td>' + (done ? '<span class="badge-done">done</span>' : '<span class="badge-new">new</span>')
+        + (r.notified_at ? '<br><span class="badge-done">emailed</span>' : (done && r.church_id ? '<br><span class="badge-done">email waits for sermon</span>' : '')) + '</td>'
         + '<td><button data-id="' + r.id + '" data-to="' + (done?'new':'done') + '">' + (done ? 'Reopen' : 'Mark done') + '</button></td>'
         + '</tr>';
     });
     document.getElementById('rows').innerHTML = html;
     Array.prototype.forEach.call(document.querySelectorAll('#rows button'), function(b){
       b.onclick = function(){
+        var body = { status: b.getAttribute('data-to') };
+        if (body.status === 'done') {
+          var cid = prompt('Church ID in the app (e.g. 367). The person who asked is emailed once it has a sermon. Leave blank to skip the email.', '');
+          if (cid === null) return;
+          if (cid.trim()) body.church_id = parseInt(cid, 10);
+        }
         b.disabled = true;
-        fetch('/admin/church-request/' + b.getAttribute('data-id'), { method:'POST', headers:{ 'x-admin-token':token, 'Content-Type':'application/json' }, body: JSON.stringify({ status: b.getAttribute('data-to') }) })
+        fetch('/admin/church-request/' + b.getAttribute('data-id'), { method:'POST', headers:{ 'x-admin-token':token, 'Content-Type':'application/json' }, body: JSON.stringify(body) })
           .then(function(){ load(); })
           .catch(function(){ b.disabled = false; });
       };
@@ -895,6 +992,11 @@ export function mountChurches(app) {
          b.denomination || null, b.website || null, b.feed_url || null, b.youtube_url || null, b.aliases || null, b.scrape_url || null, b.calendar_url || null, b.giving_url || null, Date.now()]
       );
       const smartLink = await ensureSmartLink(r.rows[0].id);
+      // Optional: the church request this fulfils. Its requester is emailed once a sermon is in.
+      const requestId = parseInt(b.request_id, 10);
+      if (Number.isFinite(requestId)) {
+        await pool.query(`UPDATE church_requests SET status = 'done', church_id = $1 WHERE id = $2`, [r.rows[0].id, requestId]);
+      }
       res.json({ ...r.rows[0], smart_link: smartLink });
     } catch (e) {
       console.error("POST /admin/church", e);
